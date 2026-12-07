@@ -282,3 +282,139 @@ def test_figure_styles_are_distinct(tmp_path):
     assert len(set(styles)) == len(names)
     assert {color for color, _ in styles} == set(PALETTE)
     assert all(a[0] != b[0] and a[1] != b[1] for a, b in zip(styles, styles[1:]))
+
+
+def test_custom_groups(tmp_path):
+    from runlog.groups import (UNGROUPED, add_group_columns, assign_groups, group_counts, group_level_columns, in_group,
+                               match_rows)
+
+    write_run(tmp_path, "dqn_1", seed=1, exp_name="dqn")
+    write_run(tmp_path, "dqn_2", seed=2, exp_name="dqn")
+    write_run(tmp_path, "ppo_1", seed=1)
+    configs = load_configs(str(tmp_path))
+
+    groups = assign_groups({}, configs, ["dqn_1", "dqn_2"], " value / {exp_name} ")
+    assert groups == {"dqn_1": "value/dqn", "dqn_2": "value/dqn"}
+    groups = assign_groups(groups, configs, ["ppo_1"], "policy")
+    groups = assign_groups(groups, configs, ["dqn_2"], "value/dqn/{seed}")   # moved one level deeper
+    assert groups["dqn_2"] == "value/dqn/2"
+    assert assign_groups(groups, configs, ["ppo_1"], "") == {"dqn_1": "value/dqn", "dqn_2": "value/dqn/2"}
+    with pytest.raises(KeyError):
+        assign_groups(groups, configs, ["ppo_1"], "{nope}")
+
+    grouped = add_group_columns(configs, groups).set_index("run")
+    assert group_level_columns(grouped) == ["meta.group.1", "meta.group.2", "meta.group.3"]
+    assert list(grouped.loc["dqn_1", ["meta.group", "meta.group.1", "meta.group.2", "meta.group.3"]]) == \
+        ["value/dqn", "value", "dqn", UNGROUPED]
+    assert grouped.loc["ppo_1", "meta.group.2"] == UNGROUPED
+
+    # Consecutive group levels read as a path; averaging at the first level merges dqn_1 and dqn_2.
+    runs = ["dqn_1", "dqn_2", "ppo_1"]
+    assert group_labels(grouped.reset_index(), runs, ["meta.group.1", "meta.group.2", "seed"])["dqn_2"] == "value/dqn, seed=2"
+    assert set(group_labels(grouped.reset_index(), runs, ["meta.group.1"]).values()) == {"value", "policy"}
+
+    counts = group_counts(groups, runs + ["new"])
+    assert list(counts["group"]) == [UNGROUPED, "policy", "value", "value/dqn", "value/dqn/2"]
+    assert list(counts["runs"]) == [1, 1, 2, 2, 1] and list(counts["level"]) == [1, 1, 1, 2, 3]
+
+    table = grouped.reset_index()
+    assert list(table.loc[in_group(table["meta.group"], "value/dqn"), "run"]) == ["dqn_1", "dqn_2"]
+    assert not in_group(table["meta.group"], "value/dq").any()  # whole levels only
+    assert list(table.loc[match_rows(table[["run", "exp_name", "seed"]], "DQN 2"), "run"]) == ["dqn_2"]
+
+
+def test_prefs_round_trip(tmp_path, monkeypatch):
+    from runlog.prefs import load_prefs, prefs_path, save_prefs
+
+    monkeypatch.setenv("RUNLOG_STATE_DIR", str(tmp_path / "state"))
+    logdir = str(tmp_path / "runs")
+    assert load_prefs(logdir) == {}
+    prefs = {"groups": {"a": "x/y"}, "group_by": ["meta.group.1"], "level": 1}
+    assert save_prefs(logdir, prefs) is True
+    assert save_prefs(logdir, prefs) is False  # unchanged: not written again
+    assert load_prefs(logdir) == prefs
+    assert not (tmp_path / "runs").exists()  # never written next to the runs
+    assert load_prefs(str(tmp_path / "other")) == {}
+
+    prefs_path(logdir).write_text("{broken")
+    with pytest.warns(UserWarning):
+        assert load_prefs(logdir) == {}
+
+
+def test_figure_family_styles(tmp_path):
+    pytest.importorskip("plotly")
+    from runlog.plots import PALETTE, metric_figure
+
+    names = ["a_1", "a_2", "a_3", "b_1", "b_2"]
+    for i, name in enumerate(names):
+        write_run(tmp_path, name, seed=i, offset=float(i))
+    runs = load_runs(str(tmp_path))
+    labels = {name: name for name in names}
+    families = {name: name[0] for name in names}
+    fig = metric_figure(runs.metrics, "charts/return", labels, names, families=families)
+    styles = {trace.name: (trace.line.color, trace.line.dash) for trace in fig.data}
+    assert {styles[n][0] for n in ("a_1", "a_2", "a_3")} == {PALETTE[0]}
+    assert {styles[n][0] for n in ("b_1", "b_2")} == {PALETTE[1]}
+    assert len({styles[n][1] for n in ("a_1", "a_2", "a_3")}) == 3
+    assert len(set(styles.values())) == len(names)
+    # One family: every line its own color again.
+    fig = metric_figure(runs.metrics, "charts/return", labels, names, families={name: "x" for name in names})
+    assert len({trace.line.color for trace in fig.data}) == len(names)
+
+
+def test_aggregate_statistics():
+    import pandas as pd
+    from runlog.stats import aggregate_scores, iqm, normalize_scores, optimality_gap, stratified_bootstrap
+
+    scores = np.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 100.0])
+    assert iqm(scores) == pytest.approx(np.mean([2.0, 3.0, 4.0, 5.0]))  # the outlier is trimmed
+    assert optimality_gap(np.array([0.5, 1.5])) == pytest.approx(0.25)
+    assert iqm(np.array([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]), axis=1).tolist() == [2.5, 6.5]
+
+    rng = np.random.default_rng(0)
+    tasks = [rng.normal(0.0, 1.0, 10), rng.normal(10.0, 1.0, 10)]
+    point, low, high = stratified_bootstrap(tasks, lambda x, axis=-1: np.mean(x, axis=axis), reps=2000)
+    assert low < point < high and point == pytest.approx(np.mean(np.concatenate(tasks)))
+    # Stratified: each task keeps its number of runs, so the 10-point gap between tasks adds no variance.
+    assert high - low < 1.5
+    assert stratified_bootstrap(tasks, iqm, reps=500) == stratified_bootstrap(tasks, iqm, reps=500)  # seeded
+
+    frame = pd.DataFrame({"group": ["a"] * 4 + ["b"] * 4, "task": ["x", "x", "y", "y"] * 2,
+                          "score": [0.0, 2.0, 10.0, 30.0, 1.0, 1.0, 20.0, 20.0]})
+    normalized = normalize_scores(frame, "min-max per task")
+    assert normalized["score"].tolist() == [0.0, 1.0, 0.0, 1.0, 0.5, 0.5, 0.5, 0.5]
+    assert normalize_scores(frame, "reference range", 0.0, 10.0)["score"].iloc[3] == 3.0
+    with pytest.raises(ValueError):
+        normalize_scores(frame, "reference range", 1.0, 1.0)
+
+    table = aggregate_scores(normalized, reps=200)
+    assert set(table["aggregate"]) == {"Mean", "Median", "IQM", "Optimality gap"}
+    row = table[(table["group"] == "b") & (table["aggregate"] == "Mean")].iloc[0]
+    assert (row["value"], row["low"], row["high"], row["runs"], row["tasks"]) == (0.5, 0.5, 0.5, 4, 2)
+
+
+def test_runs_view_and_interval_figure(tmp_path):
+    pytest.importorskip("plotly")
+    import pandas as pd
+    from runlog.analysis import run_final_scores
+    from runlog.plots import PALETTE, interval_figure, metric_figure
+
+    names = ["a_1", "a_2", "b_1"]
+    for i, name in enumerate(names):
+        write_run(tmp_path, name, seed=i, offset=float(i))
+    runs = load_runs(str(tmp_path))
+    scores = run_final_scores(runs.metrics, names, 0.5, ["charts/return"])
+    assert scores.set_index("run")["score"].to_dict() == {"a_1": 15.0, "a_2": 16.0, "b_1": 17.0}
+
+    # Runs view: one line per run, colored by group, legend listed under each group.
+    groups = {"a_1": "a", "a_2": "a", "b_1": "b"}
+    fig = metric_figure(runs.metrics, "charts/return", {n: n for n in names}, names, families=groups,
+                        legend_by_family=True)
+    assert [t.line.color for t in fig.data] == [PALETTE[0], PALETTE[0], PALETTE[1]]
+    assert [t.legendgroup for t in fig.data] == ["a", "a", "b"]
+    assert [t.legendgrouptitle.text for t in fig.data] == ["a", None, "b"]
+
+    table = pd.DataFrame({"group": ["a", "b", "a", "b"], "aggregate": ["Mean", "Mean", "IQM", "IQM"],
+                          "value": [1.0, 2.0, 1.0, 2.0], "low": [0.5, 1.5, 0.5, 1.5], "high": [1.5, 2.5, 1.5, 2.5]})
+    fig = interval_figure(table, ["a", "b"])
+    assert len(fig.data) == 4 and fig.data[0].error_x.arrayminus == (0.5,)

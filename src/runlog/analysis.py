@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from runlog.groups import is_group_level
 from runlog.reader import SCALAR_INDEX
 
 # Two-sided 95% Student t critical values by degrees of freedom; seeds are usually few, so 1.96 is too narrow.
@@ -91,12 +92,28 @@ def aggregate(matrix: np.ndarray, band: str = "95% CI") -> Tuple[np.ndarray, np.
 def group_labels(configs: pd.DataFrame, runs: Sequence[str], group_by: Sequence[str]) -> Dict[str, str]:
     """
     Label of each run's group: 'col=value, ...' of the group_by config columns, or the run name when not grouping.
+    Consecutive levels of the custom groups (meta.group.1, meta.group.2, ...) read as a path: 'dqn/gp, lr=0.1'.
     """
     if not group_by:
         return {run: run for run in runs}
     rows = configs.set_index("run").loc[list(runs), list(group_by)]
     names = {column: column[len("meta."):] if column.startswith("meta.") else column for column in group_by}
-    return {run: ", ".join(f"{names[column]}={row[column]}" for column in group_by) for run, row in rows.iterrows()}
+
+    def label(row) -> str:
+        parts, path = [], []
+        for column in group_by:
+            if is_group_level(column):
+                path.append(str(row[column]))
+                continue
+            if path:
+                parts.append("/".join(path))
+                path = []
+            parts.append(f"{names[column]}={row[column]}")
+        if path:
+            parts.append("/".join(path))
+        return ", ".join(parts)
+
+    return {run: label(row) for run, row in rows.iterrows()}
 
 
 def metric_curves(metrics: pd.DataFrame, metric: str, labels: Dict[str, str], smoothing: float = 0.0) -> Dict[Tuple[int, str], List[Tuple[np.ndarray, np.ndarray]]]:
@@ -118,7 +135,20 @@ def final_scores(metrics: pd.DataFrame, labels: Dict[str, str], last_fraction: f
     Mean of the last fraction of each run's points (by step), then mean, std and number of runs per group.
     Vector metrics get one row per element, named 'metric[i]'.
     """
-    data = metrics[metrics["run"].isin(list(labels))]
+    scores = run_final_scores(metrics, list(labels), last_fraction, metric_names)
+    if scores.empty:
+        return pd.DataFrame(columns=["group", "metric", "mean", "std", "runs"])
+    scores["group"] = scores["run"].map(labels)
+    return scores.groupby(["group", "metric"], sort=True)["score"].agg(mean="mean", std="std", runs="count").reset_index()
+
+
+def run_final_scores(metrics: pd.DataFrame, runs: Sequence[str], last_fraction: float = 0.1,
+                     metric_names: Optional[Sequence[str]] = None) -> pd.DataFrame:
+    """
+    Final score of each run and metric: mean of the last fraction of its points (by step). Columns run, metric, score;
+    vector metrics get one row per element, named 'metric[i]'.
+    """
+    data = metrics[metrics["run"].isin(list(runs))]
     if metric_names is not None:
         data = data[data["metric"].isin(list(metric_names))]
     rows = []
@@ -126,8 +156,5 @@ def final_scores(metrics: pd.DataFrame, labels: Dict[str, str], last_fraction: f
         values = run_data.sort_values("step", kind="stable")["value"].to_numpy(dtype=np.float64)
         last = values[-max(1, math.ceil(len(values) * last_fraction)):]
         name = metric if index == SCALAR_INDEX else f"{metric}[{index}]"
-        rows.append({"group": labels[run], "metric": name, "run_score": np.nanmean(last) if np.any(~np.isnan(last)) else np.nan})
-    if not rows:
-        return pd.DataFrame(columns=["group", "metric", "mean", "std", "runs"])
-    scores = pd.DataFrame(rows).groupby(["group", "metric"], sort=True)["run_score"]
-    return scores.agg(mean="mean", std="std", runs="count").reset_index()
+        rows.append({"run": run, "metric": name, "score": np.nanmean(last) if np.any(~np.isnan(last)) else np.nan})
+    return pd.DataFrame(rows, columns=["run", "metric", "score"])
