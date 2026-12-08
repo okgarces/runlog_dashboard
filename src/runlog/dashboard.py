@@ -17,8 +17,6 @@ def _():
     from runlog.prefs import load_prefs, prefs_path, save_prefs
     from runlog.stats import NORMALIZATIONS, aggregate_scores, normalize_scores
 
-    # Without a selection in the runs table, every run is loaded only when they add up to less than this.
-    LOAD_ALL_LIMIT_MB = 2000
     # Run information that identifies what to compare: legacy logs are named '<env>config<algorithm>_log_performance_...'.
     GROUPABLE_META = ("meta.algorithm", "meta.env", "meta.prefix")
     HINT_STYLE = {"color": "#52514e", "font-size": "0.85rem"}
@@ -32,7 +30,6 @@ def _():
         GROUPABLE_META,
         GROUP_COLUMN,
         HINT_STYLE,
-        LOAD_ALL_LIMIT_MB,
         NORMALIZATIONS,
         RUN_CACHE,
         SCROLL_X,
@@ -425,22 +422,22 @@ def _(SCROLL_X, clear_selection, get_selected, load_groups, mo, run_configs, set
 
 
 @app.cell
-def _(GROUP_COLUMN, LOAD_ALL_LIMIT_MB, configs, in_group, load_groups, mo, run_configs, runs_table):
+def _(GROUP_COLUMN, configs, in_group, load_groups, mo, run_configs, runs_table):
+    # Only the chosen runs are loaded: nothing until groups are chosen or rows are selected above.
     _picked = set(runs_table.value["run"])
     for _group in load_groups.value:
         _picked |= set(configs.loc[in_group(configs[GROUP_COLUMN], _group), "run"])
-    selected_runs = [run for run in run_configs["run"] if run in _picked] if _picked else list(run_configs["run"])
-    selected_mb = float(run_configs.set_index("run").loc[selected_runs, "meta.size_mb"].sum())
     mo.stop(
-        not _picked and selected_mb > LOAD_ALL_LIMIT_MB,
+        not _picked,
         mo.callout(mo.md(
-            f"All {len(selected_runs)} runs add up to {selected_mb / 1000:.1f} GB: choose groups to load or select "
-            f"runs in the table above (up to {LOAD_ALL_LIMIT_MB / 1000:.0f} GB are loaded without a choice)."
+            f"**No runs loaded.** Choose the groups to load or select runs in the table above "
+            f"({len(run_configs)} runs, {run_configs['meta.size_mb'].sum() / 1000:.1f} GB in this directory)."
         ), kind="info"),
     )
+    selected_runs = [run for run in run_configs["run"] if run in _picked]
+    selected_mb = float(run_configs.set_index("run").loc[selected_runs, "meta.size_mb"].sum())
     _top = configs.set_index("run").loc[selected_runs, GROUP_COLUMN].str.split("/").str[0].value_counts().sort_index()
-    mo.md(f"**Loaded: {len(selected_runs)} of {len(run_configs)} runs ({selected_mb:.0f} MB)**"
-          + ("" if _picked else ", all runs (nothing chosen)") + " — "
+    mo.md(f"**Loaded: {len(selected_runs)} of {len(run_configs)} runs ({selected_mb:.0f} MB)** — "
           + ", ".join(f"{group} {count}" for group, count in _top.items()))
     return selected_mb, selected_runs
 

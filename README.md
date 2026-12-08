@@ -63,8 +63,8 @@ picked = configs[configs["meta.prefix"] == "cartpoleconfigsfdqngaussianprocess"]
 runs = load_runs("results", runs=picked)
 ```
 
-The dashboard does the same: the runs table is built from the index and metrics are loaded for the selected runs
-(every run without a selection when they add up to less than 2 GB).
+The dashboard does the same: the runs table is built from the index, and metrics are loaded only for the groups and
+runs you choose (nothing is loaded until you do).
 
 ## Dashboard
 
@@ -78,7 +78,8 @@ runlog dashboard runs --edit   # open the notebook in marimo's editor to customi
   *Load the runs of groups* loads every run of the chosen groups (e.g. one environment each), together with the
   selected rows, with no size limit since it is an explicit choice; *Clear selection* unticks every row. The line
   under the table says how many runs are loaded, by top-level group. A selection is loaded once: moving runs between
-  groups or changing a chart does not reload it.
+  groups or changing a chart does not reload it. Nothing is loaded until groups are chosen or rows are selected; the
+  choice is saved with the other settings of the directory, so the next start loads the same runs.
 - **Metrics**: filter by name, group runs by config columns (mean with a 95% CI or std band across the other
   runs, e.g. seeds), smoothing, one line per element for vector metrics, auto refresh for live runs.
 - **Groups** (first; its *Show* switch hides it): put runs in groups such as `dqn/gaussian-prior`. Each level of the path is a column (`meta.group.1`,
